@@ -51,6 +51,24 @@ db.exec(`
     staff_role_id TEXT NOT NULL,
     category_id   TEXT
   );
+  CREATE TABLE IF NOT EXISTS autorole (
+    guild_id TEXT PRIMARY KEY,
+    role_id  TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS automod_config (
+    guild_id        TEXT PRIMARY KEY,
+    block_links     INTEGER DEFAULT 0,
+    block_invites   INTEGER DEFAULT 0,
+    block_spam      INTEGER DEFAULT 0,
+    block_mentions  INTEGER DEFAULT 0,
+    block_words     INTEGER DEFAULT 0,
+    timeout_minutes INTEGER DEFAULT 5
+  );
+  CREATE TABLE IF NOT EXISTS automod_words (
+    guild_id TEXT NOT NULL,
+    word     TEXT NOT NULL,
+    PRIMARY KEY (guild_id, word)
+  );
   CREATE TABLE IF NOT EXISTS tickets (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id   TEXT NOT NULL,
@@ -80,6 +98,17 @@ function profileEmbed(user, target) {
       { name: '⏱️ Vocal',   value: `**${user.vocal_minutes} min**`, inline: true },
     ).setTimestamp();
 }
+
+// ───────────────────────────────────────────────────────────────
+// AUTOMOD — protections disponibles
+// ───────────────────────────────────────────────────────────────
+const AUTOMOD_FEATURES = {
+  liens:       { column: 'block_links',    label: 'Anti-liens' },
+  invitations: { column: 'block_invites',  label: 'Anti-invitations Discord' },
+  spam:        { column: 'block_spam',     label: 'Anti-spam' },
+  mentions:    { column: 'block_mentions', label: 'Anti-mentions de masse' },
+  insultes:    { column: 'block_words',    label: 'Mots interdits' },
+};
 
 // ───────────────────────────────────────────────────────────────
 // SHOP ITEMS
@@ -220,6 +249,115 @@ const commands = [
           { name: 'Raison',   value: reason, inline: false },
         ).setTimestamp()] });
       await interaction.editReply(`✅ Report envoyé contre <@${reported.id}>.`);
+    },
+  },
+
+  // ── /autorole ────────────────────────────────────────────────
+  {
+    data: new SlashCommandBuilder()
+      .setName('autorole')
+      .setDescription('🎭 (Admin) Rôle donné automatiquement aux nouveaux membres')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addSubcommand(s => s.setName('set').setDescription('Choisir le rôle automatique')
+        .addRoleOption(o => o.setName('role').setDescription('Rôle à donner à l\'arrivée').setRequired(true)))
+      .addSubcommand(s => s.setName('off').setDescription('Désactiver l\'autorole'))
+      .addSubcommand(s => s.setName('statut').setDescription('Voir l\'autorole actuel')),
+
+    async execute(interaction) {
+      await interaction.deferReply({ ephemeral: true });
+      if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) return interaction.editReply('❌ Réservé aux admins.');
+      const guild = interaction.guild;
+      const sub   = interaction.options.getSubcommand();
+
+      if (sub === 'set') {
+        const role = interaction.options.getRole('role');
+        if (role.id === guild.id || role.managed) return interaction.editReply('❌ Ce rôle ne peut pas être donné automatiquement (@everyone ou rôle de bot/intégration).');
+        if (role.position >= guild.members.me.roles.highest.position) {
+          return interaction.editReply('❌ Mon rôle est en dessous de celui-ci. Monte le rôle du bot au-dessus de **' + role.name + '** dans les paramètres du serveur.');
+        }
+        db.prepare(`INSERT INTO autorole (guild_id,role_id) VALUES (?,?)
+          ON CONFLICT(guild_id) DO UPDATE SET role_id=excluded.role_id`).run(guild.id, role.id);
+        return interaction.editReply(`✅ Les nouveaux membres recevront automatiquement <@&${role.id}>.`);
+      }
+
+      if (sub === 'off') {
+        const r = db.prepare('DELETE FROM autorole WHERE guild_id = ?').run(guild.id);
+        return interaction.editReply(r.changes ? '✅ Autorole désactivé.' : 'ℹ️ Aucun autorole n\'était configuré.');
+      }
+
+      const row = db.prepare('SELECT role_id FROM autorole WHERE guild_id = ?').get(guild.id);
+      return interaction.editReply(row ? `🎭 Autorole actuel : <@&${row.role_id}>` : 'ℹ️ Aucun autorole configuré. Utilise `/autorole set`.');
+    },
+  },
+
+  // ── /automod ─────────────────────────────────────────────────
+  {
+    data: new SlashCommandBuilder()
+      .setName('automod')
+      .setDescription('🛡️ (Admin) Configure l\'automod')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addSubcommand(s => s.setName('activer').setDescription('Active ou désactive une protection')
+        .addStringOption(o => o.setName('protection').setDescription('Protection').setRequired(true)
+          .addChoices(...Object.entries(AUTOMOD_FEATURES).map(([value, f]) => ({ name: f.label, value }))))
+        .addBooleanOption(o => o.setName('etat').setDescription('true = activer, false = désactiver').setRequired(true)))
+      .addSubcommand(s => s.setName('mot').setDescription('Ajouter ou retirer un mot interdit')
+        .addStringOption(o => o.setName('action').setDescription('Action').setRequired(true)
+          .addChoices({ name: 'Ajouter', value: 'add' }, { name: 'Retirer', value: 'remove' }))
+        .addStringOption(o => o.setName('mot').setDescription('Le mot').setRequired(true)))
+      .addSubcommand(s => s.setName('timeout').setDescription('Durée du mute automatique (spam / mentions de masse)')
+        .addIntegerOption(o => o.setName('minutes').setDescription('Minutes (0 = pas de mute)').setRequired(true).setMinValue(0).setMaxValue(1440)))
+      .addSubcommand(s => s.setName('statut').setDescription('Voir la configuration de l\'automod')),
+
+    async execute(interaction) {
+      await interaction.deferReply({ ephemeral: true });
+      if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) return interaction.editReply('❌ Réservé aux admins.');
+      const gid = interaction.guild.id;
+      const sub = interaction.options.getSubcommand();
+      db.prepare('INSERT OR IGNORE INTO automod_config (guild_id) VALUES (?)').run(gid);
+
+      if (sub === 'activer') {
+        const key     = interaction.options.getString('protection');
+        const enabled = interaction.options.getBoolean('etat');
+        const feature = AUTOMOD_FEATURES[key];
+        if (!feature) return interaction.editReply('❌ Protection inconnue.');
+        db.prepare(`UPDATE automod_config SET ${feature.column}=? WHERE guild_id=?`).run(enabled ? 1 : 0, gid);
+        let msg = `${enabled ? '✅' : '❌'} **${feature.label}** ${enabled ? 'activé' : 'désactivé'}.`;
+        if (enabled && key === 'insultes') {
+          const n = db.prepare('SELECT COUNT(*) AS c FROM automod_words WHERE guild_id=?').get(gid).c;
+          if (!n) msg += '\n⚠️ Aucun mot interdit pour l\'instant : ajoute-en avec `/automod mot`.';
+        }
+        return interaction.editReply(msg);
+      }
+
+      if (sub === 'mot') {
+        const action = interaction.options.getString('action');
+        const word   = normalizeText(interaction.options.getString('mot').trim());
+        if (!word) return interaction.editReply('❌ Mot invalide.');
+        if (action === 'add') {
+          db.prepare('INSERT OR IGNORE INTO automod_words (guild_id,word) VALUES (?,?)').run(gid, word);
+          return interaction.editReply(`✅ Mot ajouté : \`${word}\``);
+        }
+        const r = db.prepare('DELETE FROM automod_words WHERE guild_id=? AND word=?').run(gid, word);
+        return interaction.editReply(r.changes ? `✅ Mot retiré : \`${word}\`` : '❌ Ce mot n\'est pas dans la liste.');
+      }
+
+      if (sub === 'timeout') {
+        const minutes = interaction.options.getInteger('minutes');
+        db.prepare('UPDATE automod_config SET timeout_minutes=? WHERE guild_id=?').run(minutes, gid);
+        return interaction.editReply(minutes ? `✅ Mute automatique : **${minutes} min** (spam et mentions de masse).` : '✅ Mute automatique désactivé (le message est seulement supprimé).');
+      }
+
+      const cfg   = db.prepare('SELECT * FROM automod_config WHERE guild_id = ?').get(gid);
+      const words = db.prepare('SELECT word FROM automod_words WHERE guild_id=? ORDER BY word').all(gid).map(w => w.word);
+      const lines = Object.values(AUTOMOD_FEATURES).map(f => `${cfg[f.column] ? '✅' : '❌'} ${f.label}`);
+      return interaction.editReply({ embeds: [new EmbedBuilder()
+        .setColor(COLORS.info).setTitle('🛡️ Automod — configuration')
+        .addFields(
+          { name: 'Protections',      value: lines.join('\n') },
+          { name: 'Mute automatique', value: cfg.timeout_minutes ? `${cfg.timeout_minutes} min` : 'Désactivé', inline: true },
+          { name: 'Mots interdits',   value: words.length ? words.map(w => `\`${w}\``).join(', ').slice(0, 1000) : 'Aucun', inline: false },
+        )
+        .setFooter({ text: 'Les membres avec « Gérer les messages » ou admin sont ignorés' })] });
     },
   },
 ];
@@ -365,10 +503,89 @@ client.on('interactionCreate', async interaction => {
   }
 });
 
+// ── Automod ──────────────────────────────────────────────────
+const INVITE_RE   = /(discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/i;
+const LINK_RE     = /(https?:\/\/|www\.)\S+|\b[a-z0-9-]+\.(com|net|org|fr|gg|io|xyz|tk|ru|me|co|ly|app|dev|tv|link|click)\b/i;
+const spamTracker = new Map();
+setInterval(() => spamTracker.clear(), 10 * 60 * 1000);
+
+function normalizeText(t) { return t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+function escapeRegex(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+async function runAutomod(message) {
+  const cfg = db.prepare('SELECT * FROM automod_config WHERE guild_id = ?').get(message.guild.id);
+  if (!cfg) return false;
+  const member = message.member;
+  if (!member) return false;
+  if (member.permissions.has(PermissionFlagsBits.Administrator) || member.permissions.has(PermissionFlagsBits.ManageMessages)) return false;
+
+  const content = message.content ?? '';
+  let reason = null;
+  let punish = false;
+
+  if (cfg.block_invites && INVITE_RE.test(content)) reason = 'invitation Discord';
+  else if (cfg.block_links && LINK_RE.test(content)) reason = 'lien';
+  else if (cfg.block_mentions && (message.mentions.users.size + message.mentions.roles.size) >= 5) { reason = 'mentions de masse'; punish = true; }
+  else if (cfg.block_words) {
+    const words = db.prepare('SELECT word FROM automod_words WHERE guild_id = ?').all(message.guild.id);
+    const text  = normalizeText(content);
+    for (const { word } of words) {
+      const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegex(word)}($|[^\\p{L}\\p{N}])`, 'iu');
+      if (re.test(text)) { reason = 'mot interdit'; break; }
+    }
+  }
+
+  if (!reason && cfg.block_spam) {
+    const key  = `${message.guild.id}:${message.author.id}`;
+    const now  = Date.now();
+    const list = (spamTracker.get(key) ?? []).filter(t => now - t < 5000);
+    list.push(now);
+    spamTracker.set(key, list);
+    if (list.length >= 5) { reason = 'spam'; punish = true; spamTracker.delete(key); }
+  }
+
+  if (!reason) return false;
+
+  await message.delete().catch(() => {});
+
+  let muted = false;
+  if (punish && cfg.timeout_minutes > 0) {
+    try { await member.timeout(cfg.timeout_minutes * 60 * 1000, `Automod : ${reason}`); muted = true; }
+    catch (e) { console.error('[AUTOMOD] Timeout impossible:', e.message); }
+  }
+
+  const warn = await message.channel.send(`🚫 <@${message.author.id}>, ton message a été supprimé (${reason}).${muted ? ` Tu es mute ${cfg.timeout_minutes} min.` : ''}`).catch(() => null);
+  if (warn) setTimeout(() => warn.delete().catch(() => {}), 5000);
+
+  const logsCh = message.guild.channels.cache.find(c => c.name.includes('logs') && c.isTextBased());
+  if (logsCh) {
+    await logsCh.send({ embeds: [new EmbedBuilder().setColor(COLORS.warning).setTitle('🛡️ Automod')
+      .addFields(
+        { name: 'Membre', value: `<@${message.author.id}>`, inline: true },
+        { name: 'Raison', value: reason, inline: true },
+        { name: 'Salon',  value: `<#${message.channel.id}>`, inline: true },
+        { name: 'Message', value: content.slice(0, 1000) || '—', inline: false },
+      ).setTimestamp()] }).catch(() => {});
+  }
+  return true;
+}
+
+// ── guildMemberAdd (autorole) ────────────────────────────────
+client.on('guildMemberAdd', async member => {
+  if (member.user.bot) return;
+  const row = db.prepare('SELECT role_id FROM autorole WHERE guild_id = ?').get(member.guild.id);
+  if (!row) return;
+  const role = member.guild.roles.cache.get(row.role_id);
+  if (!role) return;
+  try { await member.roles.add(role, 'Autorole'); }
+  catch (e) { console.error('[AUTOROLE]', e.message); }
+});
+
 // ── messageCreate ────────────────────────────────────────────
 const msgCooldowns = new Map();
-client.on('messageCreate', message => {
+client.on('messageCreate', async message => {
   if (message.author.bot) return;
+  if (message.guild && await runAutomod(message)) return;
   const uid = message.author.id;
   const now = Date.now();
   if (msgCooldowns.has(uid) && now - msgCooldowns.get(uid) < 60_000) return;
