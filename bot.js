@@ -506,6 +506,8 @@ client.on('interactionCreate', async interaction => {
 // ── Automod ──────────────────────────────────────────────────
 const INVITE_RE   = /(discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/i;
 const LINK_RE     = /(https?:\/\/|www\.)\S+|\b[a-z0-9-]+\.(com|net|org|fr|gg|io|xyz|tk|ru|me|co|ly|app|dev|tv|link|click)\b/i;
+// Liens autorisés même quand l'anti-liens est activé (MediaFire, GoFile)
+const ALLOWED_LINK_RE = /(?<![\w.-])(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:mediafire\.com|gofile\.io)(?![\w-])(?:\/\S*)?/gi;
 const spamTracker = new Map();
 setInterval(() => spamTracker.clear(), 10 * 60 * 1000);
 
@@ -524,7 +526,7 @@ async function runAutomod(message) {
   let punish = false;
 
   if (cfg.block_invites && INVITE_RE.test(content)) reason = 'invitation Discord';
-  else if (cfg.block_links && LINK_RE.test(content)) reason = 'lien';
+  else if (cfg.block_links && LINK_RE.test(content.replace(ALLOWED_LINK_RE, ' '))) reason = 'lien';
   else if (cfg.block_mentions && (message.mentions.users.size + message.mentions.roles.size) >= 5) { reason = 'mentions de masse'; punish = true; }
   else if (cfg.block_words) {
     const words = db.prepare('SELECT word FROM automod_words WHERE guild_id = ?').all(message.guild.id);
